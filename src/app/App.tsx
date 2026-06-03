@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Mail,
   AlertTriangle,
+  Calendar,
 } from "lucide-react";
 import {
   clearSession,
@@ -23,7 +24,10 @@ import {
   startGoogleLogin,
   type EmailAttemptDto,
   type UserProfileDto,
+  ApiValidationError,
+  type ValidationError,
 } from "./api";
+import { ScheduleTemplateScreen } from "./components/ScheduleTemplateScreen";
 
 type EmailStatus = "sent" | "failed" | "pending";
 
@@ -79,10 +83,14 @@ function mapStatus(status: EmailAttemptDto["status"]): EmailStatus {
 }
 
 function mapEmail(email: EmailAttemptDto): SentEmail {
+  console.log("Mapping email attempt:", email);
+  // recipientEmails is an array from the backend
+  const recipientEmail = email.recipientEmails?.[0] || "";
+  
   return {
     id: email.id,
-    to: email.recipientEmail,
-    toName: displayNameFromEmail(email.recipientEmail),
+    to: recipientEmail,
+    toName: displayNameFromEmail(recipientEmail),
     subject: email.subject,
     body: email.message || "",
     sentAt: new Date(email.sentAt || email.failedAt || email.createdAt),
@@ -260,28 +268,80 @@ function ComposeModal({
   onSend,
 }: {
   onClose: () => void;
-  onSend: (email: { to: string; subject: string; body: string }) => Promise<void>;
+  onSend: (email: { recipientEmails: string[]; subject: string; body: string }) => Promise<void>;
 }) {
-  const [to, setTo] = useState("");
+  const [recipients, setRecipients] = useState<string[]>([""]); // Array for multiple recipients
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const [validationErrors, setValidationErrors] = useState<ValidationError[]>([]);
+
+  const handleRecipientChange = (index: number, value: string) => {
+    setRecipients((prev) => {
+      const updated = [...prev];
+      updated[index] = value;
+      return updated;
+    });
+    clearErrors();
+  };
+
+  const addRecipient = () => {
+    setRecipients((prev) => [...prev, ""]);
+  };
+
+  const removeRecipient = (index: number) => {
+    setRecipients((prev) => {
+      const updated = prev.filter((_, i) => i !== index);
+      return updated.length ? updated : [""];
+    });
+  };
+
+  const clearErrors = () => {
+    setError("");
+    setValidationErrors([]);
+  };
 
   const handleSend = async () => {
-    if (!to.trim() || !subject.trim() || !body.trim()) {
+    clearErrors();
+    const populatedRecipients = recipients.filter((e) => e.trim());
+
+    if (!populatedRecipients.length || !subject.trim() || !body.trim()) {
       setError("Please fill in all fields before sending.");
       return;
     }
-    if (!to.includes("@") || !to.includes(".")) {
-      setError("Please enter a valid email address.");
+
+    // Validate email format
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    for (const email of populatedRecipients) {
+      if (!emailRegex.test(email.trim())) {
+        setError("Please enter valid email addresses.");
+        return;
+      }
+    }
+
+    // Check for duplicate emails (case-insensitive)
+    const normalizedEmails = populatedRecipients.map((e) => e.trim().toLowerCase());
+    const uniqueEmails = new Set(normalizedEmails);
+    if (uniqueEmails.size !== normalizedEmails.length) {
+      setError("Recipients contain duplicate email addresses.");
       return;
     }
+
     setSending(true);
     try {
-      await onSend({ to: to.trim(), subject: subject.trim(), body: body.trim() });
+      await onSend({
+        recipientEmails: populatedRecipients.map((e) => e.trim()),
+        subject: subject.trim(),
+        body: body.trim(),
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to send email.");
+      if (err instanceof ApiValidationError) {
+        setValidationErrors(err.validationErrors);
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : "Unable to send email.");
+      }
       setSending(false);
     }
   };
@@ -322,13 +382,35 @@ function ComposeModal({
             <label className="block text-[11px] font-semibold text-muted-foreground uppercase tracking-widest mb-2">
               To
             </label>
-            <input
-              type="email"
-              value={to}
-              onChange={(e) => { setTo(e.target.value); setError(""); }}
-              placeholder="recipient@example.com"
-              className="w-full bg-input-background rounded-xl px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground outline-none border border-transparent focus:border-accent-foreground/30 focus:bg-white transition-all"
-            />
+            <div className="space-y-2">
+              {recipients.map((recipient, index) => (
+                <div key={index} className="flex gap-2">
+                  <input
+                    type="email"
+                    value={recipient}
+                    onChange={(e) => handleRecipientChange(index, e.target.value)}
+                    placeholder="recipient@example.com"
+                    className="flex-1 bg-input-background rounded-xl px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground outline-none border border-transparent focus:border-accent-foreground/30 focus:bg-white transition-all"
+                  />
+                  {recipients.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => removeRecipient(index)}
+                      className="flex items-center justify-center px-3 py-2.5 text-muted-foreground hover:text-foreground hover:bg-muted rounded-xl border border-transparent transition-all"
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={addRecipient}
+                className="text-sm text-primary hover:underline mt-2"
+              >
+                + Add Recipient
+              </button>
+            </div>
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-muted-foreground uppercase tracking-widest mb-2">
@@ -337,7 +419,7 @@ function ComposeModal({
             <input
               type="text"
               value={subject}
-              onChange={(e) => { setSubject(e.target.value); setError(""); }}
+              onChange={(e) => { setSubject(e.target.value); clearErrors(); }}
               placeholder="Your subject line"
               className="w-full bg-input-background rounded-xl px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground outline-none border border-transparent focus:border-accent-foreground/30 focus:bg-white transition-all"
             />
@@ -348,7 +430,7 @@ function ComposeModal({
             </label>
             <textarea
               value={body}
-              onChange={(e) => { setBody(e.target.value); setError(""); }}
+              onChange={(e) => { setBody(e.target.value); clearErrors(); }}
               placeholder="Write your message here…"
               rows={7}
               className="w-full bg-input-background rounded-xl px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground outline-none border border-transparent focus:border-accent-foreground/30 focus:bg-white transition-all resize-none"
@@ -356,16 +438,31 @@ function ComposeModal({
           </div>
 
           <AnimatePresence>
-            {error && (
+            {(error || validationErrors.length > 0) && (
               <motion.div
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: "auto" }}
                 exit={{ opacity: 0, height: 0 }}
                 className="overflow-hidden"
               >
-                <div className="flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
-                  <AlertTriangle size={14} className="flex-shrink-0" />
-                  {error}
+                <div className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-3 space-y-2">
+                  {error && (
+                    <div className="flex items-center gap-2 font-medium">
+                      <AlertTriangle size={14} className="flex-shrink-0" />
+                      {error}
+                    </div>
+                  )}
+                  {validationErrors.length > 0 && (
+                    <ul className="space-y-1 ml-6">
+                      {validationErrors.map((err) =>
+                        err.messages.map((message, idx) => (
+                          <li key={`${err.field}-${idx}`}>
+                            <span className="font-medium">{err.field}:</span> {message}
+                          </li>
+                        ))
+                      )}
+                    </ul>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -551,14 +648,35 @@ function Dashboard({
   emails,
   onLogout,
   onCompose,
+  onSchedule,
   onSelectEmail,
 }: {
   user: User;
   emails: SentEmail[];
   onLogout: () => void;
   onCompose: () => void;
+  onSchedule: () => void;
   onSelectEmail: (email: SentEmail) => void;
 }) {
+  const ITEMS_PER_PAGE = 15;
+  const [currentPage, setCurrentPage] = useState(1);
+
+  // Calculate pagination
+  const totalPages = Math.ceil(emails.length / ITEMS_PER_PAGE);
+  const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
+  const endIndex = startIndex + ITEMS_PER_PAGE;
+  const paginatedEmails = emails.slice(startIndex, endIndex);
+
+  // Reset to page 1 if current page exceeds total pages
+  useEffect(() => {
+    if (currentPage > totalPages && totalPages > 0) {
+      setCurrentPage(1);
+    }
+  }, [totalPages, currentPage]);
+
+  const goToPage = (page: number) => {
+    setCurrentPage(Math.max(1, Math.min(page, totalPages)));
+  };
   return (
     <div className="min-h-screen bg-background flex flex-col lg:flex-row">
       {/* Sidebar */}
@@ -592,13 +710,20 @@ function Dashboard({
         </nav>
 
         {/* Compose CTA */}
-        <div className="hidden lg:block px-3 pb-3">
+        <div className="hidden lg:block px-3 pb-3 space-y-2">
           <button
             onClick={onCompose}
             className="w-full flex items-center justify-center gap-2 bg-primary text-primary-foreground py-2.5 rounded-xl text-sm font-medium hover:opacity-90 transition-all"
           >
             <Plus size={14} />
             Compose
+          </button>
+          <button
+            onClick={onSchedule}
+            className="w-full flex items-center justify-center gap-2 bg-secondary text-secondary-foreground py-2.5 rounded-xl text-sm font-medium hover:opacity-90 transition-all"
+          >
+            <Calendar size={14} />
+            Schedule
           </button>
         </div>
 
@@ -631,20 +756,31 @@ function Dashboard({
             <h1 className="font-semibold text-foreground text-lg sm:text-xl">Sent Mail</h1>
             <p className="text-xs text-muted-foreground mt-0.5" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
               {emails.length} {emails.length === 1 ? "message" : "messages"}
+              {totalPages > 1 && ` • Page ${currentPage} of ${totalPages}`}
             </p>
           </div>
-          <button
-            onClick={onCompose}
-            className="flex items-center justify-center gap-2 bg-primary text-primary-foreground px-3 sm:px-4 py-2.5 rounded-xl text-sm font-medium hover:opacity-90 transition-all flex-shrink-0"
-          >
-            <Plus size={14} />
-            <span className="hidden sm:inline">New Email</span>
-            <span className="sm:hidden">New</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={onSchedule}
+              className="flex items-center justify-center gap-2 bg-secondary text-secondary-foreground px-3 sm:px-4 py-2.5 rounded-xl text-sm font-medium hover:opacity-90 transition-all flex-shrink-0"
+            >
+              <Calendar size={14} />
+              <span className="hidden sm:inline">Schedule</span>
+              <span className="sm:hidden">+</span>
+            </button>
+            <button
+              onClick={onCompose}
+              className="flex items-center justify-center gap-2 bg-primary text-primary-foreground px-3 sm:px-4 py-2.5 rounded-xl text-sm font-medium hover:opacity-90 transition-all flex-shrink-0"
+            >
+              <Plus size={14} />
+              <span className="hidden sm:inline">New Email</span>
+              <span className="sm:hidden">New</span>
+            </button>
+          </div>
         </div>
 
         {/* Column Headers */}
-        {emails.length > 0 && (
+        {paginatedEmails.length > 0 && (
           <div className="hidden md:grid grid-cols-[auto_minmax(0,1fr)_minmax(0,1.25fr)_110px_100px_24px] lg:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_140px_110px_32px] gap-4 items-center px-6 lg:px-8 py-2.5 border-b border-border bg-muted/40">
             <div className="w-8" />
             <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-widest">Recipient</p>
@@ -656,77 +792,118 @@ function Dashboard({
         )}
 
         {/* Email List */}
-        <div className="flex-1 overflow-y-auto">
+        <div className="flex-1 overflow-y-auto flex flex-col">
           {emails.length === 0 ? (
             <EmptyState onCompose={onCompose} />
           ) : (
-            <div className="divide-y divide-border">
-              {emails.map((email, i) => (
-                <motion.button
-                  key={email.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: i * 0.05, duration: 0.25 }}
-                  onClick={() => onSelectEmail(email)}
-                  className="w-full text-left group"
-                >
-                  <div className="grid grid-cols-[auto_minmax(0,1fr)] md:grid-cols-[auto_minmax(0,1fr)_minmax(0,1.25fr)_110px_100px_24px] lg:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_140px_110px_32px] gap-3 sm:gap-4 items-center px-4 sm:px-6 lg:px-8 py-4 hover:bg-card transition-colors">
-                    <RecipientAvatar name={email.toName} />
+            <>
+              <div className="divide-y divide-border flex-1 overflow-y-auto">
+                {paginatedEmails.map((email, i) => (
+                  <motion.button
+                    key={email.id}
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ delay: i * 0.05, duration: 0.25 }}
+                    onClick={() => onSelectEmail(email)}
+                    className="w-full text-left group"
+                  >
+                    <div className="grid grid-cols-[auto_minmax(0,1fr)] md:grid-cols-[auto_minmax(0,1fr)_minmax(0,1.25fr)_110px_100px_24px] lg:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_140px_110px_32px] gap-3 sm:gap-4 items-center px-4 sm:px-6 lg:px-8 py-4 hover:bg-card transition-colors">
+                      <RecipientAvatar name={email.toName} />
 
-                    {/* Mobile: stacked layout */}
-                    <div className="md:contents flex flex-col gap-0.5 min-w-0">
-                      {/* Recipient */}
-                      <div className="md:block min-w-0">
-                        <p className="text-sm font-semibold text-foreground truncate">{email.toName}</p>
-                        <p className="text-xs text-muted-foreground truncate">{email.to}</p>
+                      {/* Mobile: stacked layout */}
+                      <div className="md:contents flex flex-col gap-0.5 min-w-0">
+                        {/* Recipient */}
+                        <div className="md:block min-w-0">
+                          <p className="text-sm font-semibold text-foreground truncate">{email.toName}</p>
+                          <p className="text-xs text-muted-foreground truncate">{email.to}</p>
+                        </div>
+
+                        {/* Subject */}
+                        <div className="min-w-0 hidden md:block">
+                          <p className="text-sm text-foreground font-medium truncate">{email.subject}</p>
+                          <p className="text-xs text-muted-foreground truncate mt-0.5">
+                            {email.body.split("\n").filter(Boolean)[2] || email.body.substring(0, 70) + "…"}
+                          </p>
+                        </div>
+                        {/* Subject (mobile) */}
+                        <p className="text-xs text-muted-foreground truncate md:hidden">{email.subject}</p>
+
+                        {/* Time */}
+                        <div className="hidden md:block flex-shrink-0">
+                          <p
+                            className="text-xs text-muted-foreground"
+                            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                          >
+                            {formatRelativeTime(email.sentAt)}
+                          </p>
+                        </div>
+
+                        {/* Status */}
+                        <div className="hidden md:block flex-shrink-0">
+                          <StatusBadge status={email.status} />
+                        </div>
+
+                        {/* Mobile: time + status row */}
+                        <div className="flex items-center gap-2 mt-1 md:hidden">
+                          <span
+                            className="text-xs text-muted-foreground"
+                            style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                          >
+                            {formatRelativeTime(email.sentAt)}
+                          </span>
+                          <StatusBadge status={email.status} />
+                        </div>
                       </div>
 
-                      {/* Subject */}
-                      <div className="min-w-0 hidden md:block">
-                        <p className="text-sm text-foreground font-medium truncate">{email.subject}</p>
-                        <p className="text-xs text-muted-foreground truncate mt-0.5">
-                          {email.body.split("\n").filter(Boolean)[2] || email.body.substring(0, 70) + "…"}
-                        </p>
-                      </div>
-                      {/* Subject (mobile) */}
-                      <p className="text-xs text-muted-foreground truncate md:hidden">{email.subject}</p>
-
-                      {/* Time */}
-                      <div className="hidden md:block flex-shrink-0">
-                        <p
-                          className="text-xs text-muted-foreground"
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {formatRelativeTime(email.sentAt)}
-                        </p>
-                      </div>
-
-                      {/* Status */}
-                      <div className="hidden md:block flex-shrink-0">
-                        <StatusBadge status={email.status} />
-                      </div>
-
-                      {/* Mobile: time + status row */}
-                      <div className="flex items-center gap-2 mt-1 md:hidden">
-                        <span
-                          className="text-xs text-muted-foreground"
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {formatRelativeTime(email.sentAt)}
-                        </span>
-                        <StatusBadge status={email.status} />
-                      </div>
+                      {/* Chevron */}
+                      <ChevronRight
+                        size={15}
+                        className="hidden md:block text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0"
+                      />
                     </div>
+                  </motion.button>
+                ))}
+              </div>
 
-                    {/* Chevron */}
-                    <ChevronRight
-                      size={15}
-                      className="hidden md:block text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0"
-                    />
+              {/* Pagination Controls */}
+              {totalPages > 1 && (
+                <div className="flex items-center justify-center gap-2 px-4 sm:px-6 lg:px-8 py-4 border-t border-border bg-muted/30 flex-shrink-0">
+                  <button
+                    onClick={() => goToPage(currentPage - 1)}
+                    disabled={currentPage === 1}
+                    className="flex items-center justify-center gap-1.5 px-3 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-all"
+                  >
+                    <ChevronRight size={16} className="rotate-180" />
+                    <span className="hidden sm:inline">Previous</span>
+                  </button>
+
+                  <div className="flex items-center gap-1">
+                    {Array.from({ length: totalPages }, (_, i) => i + 1).map((page) => (
+                      <button
+                        key={page}
+                        onClick={() => goToPage(page)}
+                        className={`w-8 h-8 rounded-lg text-xs font-medium transition-all ${
+                          page === currentPage
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground hover:bg-muted"
+                        }`}
+                      >
+                        {page}
+                      </button>
+                    ))}
                   </div>
-                </motion.button>
-              ))}
-            </div>
+
+                  <button
+                    onClick={() => goToPage(currentPage + 1)}
+                    disabled={currentPage === totalPages}
+                    className="flex items-center justify-center gap-1.5 px-3 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-all"
+                  >
+                    <span className="hidden sm:inline">Next</span>
+                    <ChevronRight size={16} />
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </main>
@@ -741,6 +918,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [emails, setEmails] = useState<SentEmail[]>([]);
   const [composing, setComposing] = useState(false);
+  const [scheduling, setScheduling] = useState(false);
   const [selectedEmail, setSelectedEmail] = useState<SentEmail | null>(null);
   const [booting, setBooting] = useState(true);
   const [appError, setAppError] = useState("");
@@ -794,9 +972,9 @@ export default function App() {
     setAppError("");
   };
 
-  const handleSend = async (data: { to: string; subject: string; body: string }) => {
+  const handleSend = async (data: { recipientEmails: string[]; subject: string; body: string }) => {
     const attempt = await sendEmail({
-      recipientEmail: data.to,
+      recipientEmails: data.recipientEmails,
       subject: data.subject,
       message: data.body,
     });
@@ -813,7 +991,7 @@ export default function App() {
 
   const handleRetry = async (email: SentEmail) => {
     const attempt = await sendEmail({
-      recipientEmail: email.to,
+      recipientEmail: [email.to],
       subject: email.subject,
       message: email.body,
     });
@@ -869,6 +1047,7 @@ export default function App() {
                 emails={emails}
                 onLogout={handleLogout}
                 onCompose={() => setComposing(true)}
+                onSchedule={() => setScheduling(true)}
                 onSelectEmail={setSelectedEmail}
               />
             )}
@@ -879,6 +1058,15 @@ export default function App() {
       <AnimatePresence>
         {composing && (
           <ComposeModal onClose={() => setComposing(false)} onSend={handleSend} />
+        )}
+        {scheduling && (
+          <ScheduleTemplateScreen
+            onClose={() => setScheduling(false)}
+            onScheduleSuccess={async () => {
+              const history = await getEmailHistory();
+              setEmails(history.map(mapEmail));
+            }}
+          />
         )}
         {selectedEmail && (
           <DetailModal

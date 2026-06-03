@@ -1,4 +1,4 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "https://localhost:7209";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8081";
 const TOKEN_KEY = "mailo_access_token";
 const OAUTH_STATE_KEY = "mailo_google_oauth_state";
 
@@ -17,10 +17,10 @@ export type AuthResponse = {
 
 export type EmailAttemptDto = {
   id: string;
-  recipientEmail: string;
+  recipientEmails: string[];
   subject: string;
   message?: string | null;
-  status: "Sending" | "Sent" | "Failed";
+  status: "Sending" | "Sent" | "Failed" | "Scheduled";
   createdAt: string;
   sentAt?: string | null;
   failedAt?: string | null;
@@ -28,10 +28,32 @@ export type EmailAttemptDto = {
 };
 
 export type SendEmailPayload = {
-  recipientEmail: string;
+  recipientEmails: string[];
   subject: string;
   message: string;
 };
+
+// Validation error type for structured error display
+export type ValidationError = {
+  field: string;
+  messages: string[];
+};
+
+// Custom error class that holds validation errors
+export class ApiValidationError extends Error {
+  public validationErrors: ValidationError[] = [];
+
+  constructor(validationErrors: ValidationError[] = [], message: string = "Validation failed") {
+    super(message);
+    this.validationErrors = validationErrors;
+    this.name = "ApiValidationError";
+  }
+
+  // Get all error messages as a flat list
+  getAllMessages(): string[] {
+    return this.validationErrors.flatMap((err) => err.messages);
+  }
+}
 
 type LoginUrlResponse = {
   authorizationUrl: string;
@@ -113,22 +135,90 @@ async function request<T>(path: string, init: RequestInit = {}) {
   });
 
   if (!response.ok) {
-    const message = await readErrorMessage(response);
-    throw new Error(message || `Request failed with status ${response.status}.`);
+    const error = await readErrorMessage(response);
+    throw error;
   }
 
   return response.json() as Promise<T>;
 }
 
-async function readErrorMessage(response: Response) {
+async function readErrorMessage(response: Response): Promise<Error> {
   try {
     const payload = await response.json();
-    if (typeof payload?.detail === "string") return payload.detail;
-    if (typeof payload?.title === "string") return payload.title;
-    if (payload?.errors) return Object.values(payload.errors).flat().join(" ");
-  } catch {
-    return "";
-  }
 
-  return "";
+    // Handle validation errors (ASP.NET Core format)
+    if (payload?.errors && typeof payload.errors === "object") {
+      const validationErrors: ValidationError[] = Object.entries(payload.errors).map(
+        ([field, messages]) => ({
+          field,
+          messages: Array.isArray(messages) ? messages : [String(messages)],
+        })
+      );
+      return new ApiValidationError(validationErrors, "Please fix the errors below");
+    }
+
+    // Handle single message responses
+    if (typeof payload?.detail === "string") return new Error(payload.detail);
+    if (typeof payload?.title === "string") return new Error(payload.title);
+
+    // Fallback
+    return new Error(payload?.message || "Request failed");
+  } catch (err) {
+    if (err instanceof Error && err.message !== "Request failed") {
+      return err;
+    }
+    return new Error(`Request failed with status ${response.status}.`);
+  }
 }
+
+export type TemplateMetadata = {
+  id: string;
+  name: string;
+  description?: string;
+};
+
+export function getTemplates() {
+  return authorizedRequest<TemplateMetadata[]>("/api/templates");
+}
+
+export function getTemplateSchema(templateId: string) {
+  return authorizedRequest<TemplateSchemaResponse>(
+    `/api/templates/${templateId}/schema`
+  );
+}
+
+export function scheduleEmail(payload: {
+  templateId: string;
+  fieldValues: Record<string, string>;
+  recipientEmails: string[];
+  scheduledAt: string;
+}) {
+  return authorizedRequest("/api/emails/scheduled", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+
+export type TemplateSchemaResponse = {
+  templateId: string;
+  name: string;
+  description?: string;
+  fields: TemplateField[];
+  schedulingOffsetDays?: number;
+  schedulingTargetField?: string;
+};
+
+
+export type TemplateField = {
+  name: string;
+  label: string;
+  type: "text" | "date" | "email";
+  required: boolean;
+  validation?: TemplateFieldValidation | null;
+};
+
+export type TemplateFieldValidation = {
+  minLength?: number;
+  maxLength?: number;
+};
